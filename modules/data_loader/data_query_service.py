@@ -5,8 +5,9 @@ from typing import List, Optional
 import os, json, numpy as np
 from dotenv import load_dotenv
 
-from langchain_openai import OpenAIEmbeddings, ChatOpenAI
+from langchain_openai import ChatOpenAI
 from helpers.collections import get_existing_collection
+from helpers.embeddings import GeminiEmbeddings
 
 load_dotenv()
 router = APIRouter()
@@ -17,16 +18,17 @@ class QueryRequest(BaseModel):
     query: str
     namespace: Optional[str] = None
     base_collection: str = "knowledge"
-    temperature: float = 0.3
+    temperature: float = 0.0
+    top_k: Optional[int] = None
+
+STRICT_NO_ANSWER_RESPONSE = "I don't know based on the provided documents."
 
 # ---------------- Stream Query Response ----------------
 async def stream_query_response(query: str, vector_ids: List[str], namespace: Optional[str],
-                                base_collection: str, temperature: float):
+                                base_collection: str, temperature: float,
+                                top_k: Optional[int] = None):
     try:
-        embeddings = OpenAIEmbeddings(
-            model="text-embedding-3-small",
-            headers={"User-Agent": os.getenv("USER_AGENT", "VectorIQ/0.1.0")}
-        )
+        embeddings = GeminiEmbeddings()
 
         # Get existing collection
         collection = get_existing_collection(base_collection, namespace)
@@ -84,6 +86,14 @@ async def stream_query_response(query: str, vector_ids: List[str], namespace: Op
         sims = []
         for emb in doc_embeds:
             v = np.array(emb, dtype=np.float32)
+            if v.shape != query_emb.shape:
+                raise HTTPException(
+                    status_code=400,
+                    detail=(
+                        f"Embedding dimension mismatch (query={query_emb.shape[0]}, doc={v.shape[0]}). "
+                        "Please re-upload the selected documents so they are indexed with Gemini embeddings."
+                    ),
+                )
             vnorm = np.linalg.norm(v)
             # Convert numpy scalar to Python float to avoid ambiguous truth value errors
             vnorm = float(vnorm.item() if hasattr(vnorm, 'item') else vnorm)
@@ -91,12 +101,26 @@ async def stream_query_response(query: str, vector_ids: List[str], namespace: Op
                 vnorm = 1.0
             sims.append(float(np.dot(query_emb, v) / (qnorm * vnorm)))
 
+        returned_ids = results.get("ids")
+        if returned_ids is None:
+            returned_ids = vector_ids
+        elif isinstance(returned_ids, np.ndarray):
+            returned_ids = returned_ids.tolist() if returned_ids.size > 0 else vector_ids
+
         order = sorted(range(len(sims)), key=lambda i: sims[i], reverse=True)
+        if top_k is not None and top_k > 0:
+            order = order[:top_k]
+
         ranked_docs = [docs[i] for i in order]
         ranked_meta = [metadatas[i] for i in order]
-        ranked_ids = [vector_ids[i] for i in order]
+        ranked_ids = [returned_ids[i] if i < len(returned_ids) else vector_ids[i] for i in order]
 
-        # Prepare context
+        # Filter out empty chunks and prepare context
+        non_empty_indices = [i for i, doc in enumerate(ranked_docs) if isinstance(doc, str) and doc.strip()]
+        ranked_docs = [ranked_docs[i] for i in non_empty_indices]
+        ranked_meta = [ranked_meta[i] for i in non_empty_indices]
+        ranked_ids = [ranked_ids[i] for i in non_empty_indices]
+
         context = "\n\n".join([f"[Doc {i+1}]\n{ranked_docs[i]}" for i in range(len(ranked_docs))])
         sources = []
         for i in range(len(ranked_docs)):
@@ -111,19 +135,57 @@ async def stream_query_response(query: str, vector_ids: List[str], namespace: Op
                 "source": meta.get("source", "Unknown source") if isinstance(meta, dict) else "Unknown source"
             })
 
-        # Build LLM prompt
+        if not context.strip():
+            yield "data: " + json.dumps({
+                "type": "metadata",
+                "sources": [],
+                "total_chunks": 0
+            }) + "\n\n"
+            yield "data: " + json.dumps({
+                "type": "content",
+                "content": STRICT_NO_ANSWER_RESPONSE
+            }) + "\n\n"
+            yield "data: " + json.dumps({
+                "type": "final",
+                "summary": "Response completed",
+                "total_tokens": len(STRICT_NO_ANSWER_RESPONSE.split())
+            }) + "\n\n"
+            return
+
+        # Build strict document-grounded LLM prompt
         system_prompt = (
-            "You are a helpful assistant. Use only the provided context documents to answer clearly and accurately. "
-            "If the answer cannot be found in the documents, say so."
+            "You are a strict document-grounded question-answering assistant. "
+            "You MUST answer ONLY using facts explicitly stated in the provided Context Documents. "
+            "Do NOT use any prior knowledge, general knowledge, outside information, assumptions, or extrapolation. "
+            "Do NOT infer or fill in missing details that are not directly supported by the Context Documents. "
+            "If the answer cannot be found in the provided Context Documents, or if the Context Documents do not contain enough information to answer the question, "
+            f'reply with exactly: "{STRICT_NO_ANSWER_RESPONSE}"'
         )
 
         user_prompt = (
-            f"Question: {query}\n\n"
             f"Context Documents:\n{context}\n\n"
-            "Give a concise, human-friendly answer using this context."
+            f"Question: {query}\n\n"
+            "Instructions:\n"
+            "- Answer using ONLY the Context Documents above.\n"
+            "- Do NOT include any information that is not explicitly present in the Context Documents.\n"
+            f'- If the answer is not in the Context Documents, respond with: "{STRICT_NO_ANSWER_RESPONSE}"'
         )
 
-        llm = ChatOpenAI(model="gpt-4o-mini", temperature=temperature, streaming=True)
+        deepseek_api_key = os.getenv("DEEPSEEK_API_KEY") or os.getenv("DEEPSHEEK_API_KEY")
+        if not deepseek_api_key:
+            raise HTTPException(
+                status_code=500,
+                detail="DeepSeek API key not found. Set DEEPSEEK_API_KEY (or DEEPSHEEK_API_KEY) in .env."
+            )
+
+        # Force deterministic decoding for strict document-grounded RAG
+        llm = ChatOpenAI(
+            model=os.getenv("DEEPSEEK_MODEL", "deepseek-chat"),
+            api_key=deepseek_api_key,
+            base_url=os.getenv("DEEPSEEK_BASE_URL", "https://api.deepseek.com"),
+            temperature=0.0,
+            streaming=True,
+        )
 
         # Send metadata first
         yield "data: " + json.dumps({
@@ -168,7 +230,8 @@ async def query_vectors(request: QueryRequest):
             vector_ids=request.ids,
             namespace=request.namespace,
             base_collection=request.base_collection,
-            temperature=request.temperature
+            temperature=request.temperature,
+            top_k=request.top_k,
         ),
         media_type="text/event-stream",
         headers={

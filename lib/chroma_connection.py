@@ -14,11 +14,8 @@ _temporary_collection: Collection | None = None
 def get_chroma_client() -> ClientAPI:
     global _client
     if _client is None:
-        _client = chromadb.CloudClient(
-            api_key=os.getenv("CHROMA_API_KEY"),
-            tenant=os.getenv("CHROMA_TENANT"),
-            database=os.getenv("CHROMA_DATABASE")
-        )
+        chroma_path = os.getenv("CHROMA_PATH", "./chroma_data")
+        _client = chromadb.PersistentClient(path=chroma_path)
     return _client
 
 def get_permanent_collection(base_collection: str = "knowledge", namespace: str = None) -> Collection:

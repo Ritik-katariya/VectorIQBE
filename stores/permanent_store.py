@@ -2,7 +2,7 @@ from typing import List, Optional
 import uuid
 from langchain_core.documents import Document
 
-from langchain_openai import OpenAIEmbeddings
+from helpers.embeddings import GeminiEmbeddings
 
 from lib.chroma_connection import get_permanent_collection, get_chroma_client
 import os
@@ -12,10 +12,10 @@ load_dotenv()  # Add this line to load environment variables
 
 class PermanentVectorStore:
     """
-    Local Chroma + OpenAI embeddings (requires OPENAI_API_KEY in env).
+    Local Chroma + Gemini embeddings (requires GEMINI_API_KEY in env).
     Use `namespace` to separate tenants (stored in metadata & collection name suffix).
     """
-    def __init__(self, model_name: str = "text-embedding-3-small"):
+    def __init__(self, model_name: str = "gemini-embedding-001"):
         self.model_name = model_name
         self._embed = None
         self._client = None
@@ -23,11 +23,8 @@ class PermanentVectorStore:
     @property
     def embed(self):
         if self._embed is None:
-            # OpenAIEmbeddings reads OPENAI_API_KEY from environment
-            self._embed = OpenAIEmbeddings(
-                model=self.model_name,
-                headers={"User-Agent": os.getenv("USER_AGENT", "VectorIQ/0.1.0")}
-            )
+            # GeminiEmbeddings reads GEMINI_API_KEY from environment
+            self._embed = GeminiEmbeddings(model=self.model_name)
         return self._embed
     
     @property
