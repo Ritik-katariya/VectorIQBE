@@ -1,7 +1,7 @@
 from typing import List
 import uuid
 from langchain_core.documents import Document
-from langchain_openai import OpenAIEmbeddings
+from helpers.embeddings import GeminiEmbeddings
 from lib.chroma_connection import get_temporary_collection, get_chroma_client
 import os
 from dotenv import load_dotenv
@@ -13,11 +13,8 @@ class SessionStore:
     In-memory session store for temporary chunks.
     NOT for production persistence—attach Redis if needed.
     """
-    def __init__(self, model_name: str = "text-embedding-3-small"):
-        self.embed = OpenAIEmbeddings(
-            model=model_name,
-            headers={"User-Agent": os.getenv("USER_AGENT", "VectorIQ/0.1.0")}
-        )
+    def __init__(self, model_name: str = "gemini-embedding-001"):
+        self.embed = GeminiEmbeddings(model=model_name)
         self.client = get_chroma_client()
 
     def put(self, session_id: str, chunks: List[Document]) -> list[str]:
